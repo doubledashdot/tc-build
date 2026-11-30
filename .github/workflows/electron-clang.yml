@@ -99,6 +99,7 @@ jobs:
                 zlib1g-dev \
                 zstd
               pip3 install --no-cache-dir --upgrade cmake
+              cmake --version
               git config --global --add safe.directory "*"
               ./build-toolchain.sh
             '
