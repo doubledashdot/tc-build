@@ -861,11 +861,53 @@ class LLVMSlimInstrumentedBuilder(LLVMInstrumentedBuilder, LLVMSlimBuilder):
 
 
 class LLVMSourceManager(GitSourceManager):
-    def __init__(self, repo):
+    def __init__(self, repo: Path) -> None:
         super().__init__(repo)
 
+        self.patches: list[Path] = []
         self._pretty_name = 'LLVM'
         self._repo_url = 'https://github.com/llvm/llvm-project.git'
+
+    def _is_patch_applied(self, patch: Path) -> bool:
+        return (
+            subprocess.run(
+                ['git', 'apply', '--reverse', '--check', patch],
+                capture_output=True,
+                check=False,
+                cwd=self.repo,
+                text=True,
+            ).returncode
+            == 0
+        )
+
+    def apply_patches(self) -> None:
+        if not self.patches:
+            return
+
+        tc_build.utils.print_header(f"Patching {self._pretty_name}")
+        for patch in self.patches:
+            if self._is_patch_applied(patch):
+                tc_build.utils.print_info(f"Patch '{patch.name}' already applied, skipping...")
+                continue
+
+            tc_build.utils.print_info(f"Applying patch '{patch.name}'...")
+            self.git(['apply', '-3', patch])
+            self.git(['reset', '--quiet'])
+
+    def unapply_patches(self) -> None:
+        if not self.patches or not self.repo.exists():
+            return
+
+        reverted = False
+        for patch in reversed(self.patches):
+            if self._is_patch_applied(patch):
+                tc_build.utils.print_info(
+                    f"Reverting patch '{patch.name}' before updating {self._pretty_name}..."
+                )
+                self.git(['apply', '--reverse', patch])
+                reverted = True
+        if reverted:
+            self.git(['reset', '--quiet'])
 
     @staticmethod
     def default_projects():

@@ -1,0 +1,102 @@
+name: Build & upload Proton Clang
+
+on:
+  workflow_dispatch:
+    inputs:
+      llvm_ref:
+        description: 'LLVM git ref (branch, tag, or commit)'
+        required: false
+        default: 'main'
+        type: string
+      lto:
+        description: 'LTO mode (thin recommended on standard GitHub runners)'
+        required: false
+        default: 'thin'
+        type: choice
+        options:
+          - thin
+          - full
+          - none
+      pgo:
+        description: 'PGO benchmark'
+        required: false
+        default: 'kernel-defconfig-slim'
+        type: choice
+        options:
+          - kernel-defconfig
+          - kernel-defconfig-slim
+          - none
+      upload:
+        description: 'Upload built toolchain to GH_REL_REPO'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '0 22 * * SAT'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            bc \
+            binutils-dev \
+            bison \
+            build-essential \
+            ca-certificates \
+            clang \
+            cmake \
+            curl \
+            file \
+            flex \
+            gcc \
+            g++ \
+            git \
+            jq \
+            libelf-dev \
+            libssl-dev \
+            lld \
+            make \
+            ninja-build \
+            patchelf \
+            pkg-config \
+            python3-dev \
+            texinfo \
+            u-boot-tools \
+            xz-utils \
+            zlib1g-dev \
+            zstd
+
+      - name: Build Proton Clang
+        env:
+          PROTON_LLVM_REF: ${{ inputs.llvm_ref || 'main' }}
+          PROTON_LTO: ${{ inputs.lto || 'thin' }}
+          PROTON_PGO: ${{ inputs.pgo || 'kernel-defconfig-slim' }}
+        run: ./build-toolchain.sh
+
+      - name: Upload Proton Clang
+        if: ${{ github.event_name == 'schedule' || inputs.upload }}
+        env:
+          GH_USER: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_REL_REPO: ${{ vars.GH_REL_REPO || 'doubledashdot/proton-clang' }}
+          GH_REL_BRANCH: ${{ vars.GH_REL_BRANCH || 'main' }}
+          GH_BUILD_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          GIT_AUTHOR_NAME: ${{ vars.GIT_AUTHOR_NAME || github.actor }}
+          GIT_AUTHOR_EMAIL: ${{ vars.GIT_AUTHOR_EMAIL || format('{0}@users.noreply.github.com', github.actor) }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+        run: ./upload-build.sh

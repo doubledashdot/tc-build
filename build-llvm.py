@@ -569,9 +569,17 @@ if args.llvm_folder:
 else:
     llvm_folder = Path(src_folder, 'llvm-project')
 llvm_source = LLVMSourceManager(llvm_folder)
+if not args.llvm_folder:
+    patches_folder = Path(tc_build_folder, 'patches')
+    if patches_folder.is_dir():
+        llvm_source.patches = sorted(patches_folder.glob('*.patch'))
+llvm_already_exists = llvm_folder.exists()
 llvm_source.download(args.ref, args.shallow_clone)
 if not (args.llvm_folder or args.no_update):
+    if llvm_already_exists:
+        llvm_source.unapply_patches()
     llvm_source.update(args.ref)
+llvm_source.apply_patches()
 
 # Get host tools
 tc_build.utils.print_header('Checking CC and LD')
