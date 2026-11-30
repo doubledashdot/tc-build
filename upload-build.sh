@@ -3,8 +3,11 @@
 set -euo pipefail
 
 base="$(dirname "$(readlink -f "$0")")"
-install_dir="${PROTON_INSTALL_DIR:-$base/install}"
+install_dir="${ELECTRON_INSTALL_DIR:-$base/install}"
 llvm_dir="${LLVM_FOLDER:-$base/src/llvm-project}"
+skip_git_push="${ELECTRON_SKIP_GIT_PUSH:-1}"
+force_git_push="${ELECTRON_FORCE_GIT_PUSH:-0}"
+upload_tarball="${ELECTRON_UPLOAD_TARBALL:-1}"
 
 function die() {
     echo "Error: $*" >&2
@@ -24,7 +27,7 @@ function gh_call() {
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
         -X "$req" \
-        "https://$server.github.com/repos/$GH_REL_REPO/$endpoint" \
+        "https://$server.github.com/repos/$GH_REL_REPO${endpoint:+/$endpoint}" \
         "$@")" || {
         local ret=$?
         echo "Request failed with exit code $ret:" >&2
@@ -51,7 +54,7 @@ function tg_send() {
         >/dev/null
 }
 
-for cmd in curl git jq tar; do
+for cmd in curl git jq ldd tar; do
     command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' could not be found, please install it!"
 done
 
@@ -60,7 +63,7 @@ done
 [[ -d $llvm_dir ]] || die "LLVM source directory '$llvm_dir' does not exist!"
 
 [[ -n ${GH_TOKEN:-} ]] || die "GH_TOKEN environment variable is required!"
-[[ -n ${GH_REL_REPO:-} ]] || die "GH_REL_REPO environment variable is required (e.g. 'username/proton-clang')!"
+[[ -n ${GH_REL_REPO:-} ]] || die "GH_REL_REPO environment variable is required (e.g. 'username/electron-clang')!"
 
 GH_USER="${GH_USER:-${GITHUB_ACTOR:-x-access-token}}"
 if [[ -z ${GH_BUILD_REPO:-} ]]; then
@@ -77,6 +80,8 @@ rel_date="$(LC_TIME=C date "+%Y%m%d")"
 rel_friendly_date="$(LC_TIME=C date "+%B %-d, %Y")"
 clang_version="$("$install_dir/bin/clang" --version | head -n1 | sed -n 's/.*clang version \([^ ]*\).*/\1/p')"
 [[ -n $clang_version ]] || clang_version="$("$install_dir/bin/clang" --version | head -n1)"
+glibc_ver="$(ldd --version 2>&1 | head -n1 || true)"
+[[ -n $glibc_ver ]] || glibc_ver="unknown"
 
 # Generate release info
 builder_commit="$(git -C "$base" rev-parse HEAD)"
@@ -93,16 +98,15 @@ else
     binutils_ver="unknown"
 fi
 
-# Check GitHub's 100 MiB per-file limit before pushing unpacked files to Git
-git_push_enabled=1
-if [[ ${PROTON_SKIP_GIT_PUSH:-0} == "1" ]]; then
-    git_push_enabled=0
-else
+# Unpacked Git pushes are disabled by default to avoid bloating Git history with binaries
+git_push_enabled=0
+if [[ $skip_git_push == "0" ]]; then
+    git_push_enabled=1
     large_files="$(find "$install_dir" -type f -size +104857599c)"
-    if [[ -n $large_files ]] && [[ ${PROTON_FORCE_GIT_PUSH:-0} != "1" ]]; then
+    if [[ -n $large_files ]] && [[ $force_git_push != "1" ]]; then
         echo "Warning: The following files exceed GitHub's 100 MiB per-file Git limit:" >&2
         printf '%s\n' "$large_files" >&2
-        echo "Skipping unpacked Git push and publishing release tarball asset instead (set PROTON_FORCE_GIT_PUSH=1 to force)." >&2
+        echo "Skipping unpacked Git push and publishing release tarball asset instead (set ELECTRON_FORCE_GIT_PUSH=1 to force)." >&2
         git_push_enabled=0
     fi
 fi
@@ -118,7 +122,7 @@ if ((git_push_enabled)); then
     GIT_TERMINAL_PROMPT=0 git -c "http.https://github.com/.extraheader=$auth_header" clone \
         "https://github.com/$GH_REL_REPO.git" "$rel_repo"
 
-    pushd "$rel_repo" >/dev/null
+    pushd "$rel_repo" >/dev/null || die "Failed to enter '$rel_repo'"
     if [[ -n ${GIT_AUTHOR_NAME:-} ]]; then
         git config user.name "$GIT_AUTHOR_NAME"
     fi
@@ -158,8 +162,11 @@ Builder commit: https://github.com/$GH_BUILD_REPO/commit/$builder_commit"
     else
         echo "No changes to commit to $GH_REL_REPO."
     fi
-    popd >/dev/null
-else
+    popd >/dev/null || die "Failed to leave '$rel_repo'"
+elif [[ -z $rel_branch ]]; then
+    if repo_info="$(gh_call GET api "" -sS 2>/dev/null)"; then
+        rel_branch="$(jq -r '.default_branch // empty' <<<"$repo_info")"
+    fi
     rel_branch="${rel_branch:-main}"
 fi
 
@@ -171,8 +178,37 @@ if resp="$(gh_call GET api "releases/tags/$rel_date" -sS 2>/dev/null)"; then
     fi
 fi
 
+# Prepare tarball metadata so the download command can be included in the release body
+tarball_name=""
+tarball_mime=""
+extract_cmd=""
+if ((!git_push_enabled)) || [[ $upload_tarball == "1" ]]; then
+    if command -v zstd >/dev/null 2>&1; then
+        tarball_name="electron-clang-$rel_date.tar.zst"
+        tarball_mime="application/zstd"
+        extract_cmd="tar --zstd -xf -"
+    else
+        tarball_name="electron-clang-$rel_date.tar.xz"
+        tarball_mime="application/x-xz"
+        extract_cmd="tar -xJf -"
+    fi
+fi
+
 # Create new release
-rel_body="Automated build of LLVM + Clang $clang_version as of commit [$short_llvm_commit]($llvm_commit_url) and binutils $binutils_ver."
+rel_body="Automated build of LLVM + Clang $clang_version as of commit [$short_llvm_commit]($llvm_commit_url) and binutils $binutils_ver.
+
+- **Minimum glibc:** \`$glibc_ver\`"
+
+if [[ -n $tarball_name ]]; then
+    expected_tarball_url="https://github.com/$GH_REL_REPO/releases/download/$rel_date/$tarball_name"
+    rel_body+="
+
+### Quick Download & Extract
+\`\`\`bash
+curl -LSs \"$expected_tarball_url\" | $extract_cmd
+\`\`\`"
+fi
+
 payload="$(jq -nc \
     --arg tag_name "$rel_date" \
     --arg target_commitish "$rel_branch" \
@@ -185,17 +221,13 @@ rel_id="$(jq -r .id <<<"$resp")"
 echo "Release created: $rel_url"
 echo "Release ID: $rel_id"
 
-# Upload tarball asset if requested or if unpacked git push was skipped
+# Upload tarball asset
 tarball_url=""
-if ((!git_push_enabled)) || [[ ${PROTON_UPLOAD_TARBALL:-0} == "1" ]]; then
-    if command -v zstd >/dev/null 2>&1; then
-        tarball_name="proton-clang-$rel_date.tar.zst"
+if [[ -n $tarball_name ]]; then
+    if [[ $tarball_name == *.tar.zst ]]; then
         tar -I "zstd -T0 -19" --exclude=".gitignore" -cf "$workdir/$tarball_name" -C "$install_dir" .
-        tarball_mime="application/zstd"
     else
-        tarball_name="proton-clang-$rel_date.tar.xz"
         tar --exclude=".gitignore" -cJf "$workdir/$tarball_name" -C "$install_dir" .
-        tarball_mime="application/x-xz"
     fi
 
     asset_resp="$(gh_call POST uploads "releases/$rel_id/assets?name=$tarball_name" \
