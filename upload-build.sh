@@ -38,6 +38,21 @@ function gh_call() {
     printf '%s\n' "$resp"
 }
 
+# Helper function to upload a release asset and print its download URL
+function upload_asset() {
+    local rel_id="$1"
+    local file_path="$2"
+    local mime_type="$3"
+    local asset_name
+    asset_name="$(basename "$file_path")"
+
+    local asset_resp
+    asset_resp="$(gh_call POST uploads "releases/$rel_id/assets?name=$asset_name" \
+        -H "Content-Type: $mime_type" \
+        --data-binary "@$file_path" -sS)"
+    jq -r .browser_download_url <<<"$asset_resp"
+}
+
 # Helper function to send a Telegram message
 function tg_send() {
     local msg_type="$1"
@@ -54,7 +69,7 @@ function tg_send() {
         >/dev/null
 }
 
-for cmd in curl git jq ldd tar; do
+for cmd in curl git jq ldd sha256sum tar; do
     command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' could not be found, please install it!"
 done
 
@@ -62,8 +77,8 @@ done
 [[ -x $install_dir/bin/clang ]] || die "Clang binary '$install_dir/bin/clang' not found!"
 [[ -d $llvm_dir ]] || die "LLVM source directory '$llvm_dir' does not exist!"
 
-[[ -n ${GH_TOKEN:-} ]] || die "GH_TOKEN environment variable is required!"
-[[ -n ${GH_REL_REPO:-} ]] || die "GH_REL_REPO environment variable is required (e.g. 'username/electron-clang')!"
+GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+[[ -n $GH_TOKEN ]] || die "GH_TOKEN (or GITHUB_TOKEN) environment variable is required!"
 
 GH_USER="${GH_USER:-${GITHUB_ACTOR:-x-access-token}}"
 if [[ -z ${GH_BUILD_REPO:-} ]]; then
@@ -74,6 +89,9 @@ if [[ -z ${GH_BUILD_REPO:-} ]]; then
         GH_BUILD_REPO="$(sed -E 's#^(https?://[^/]+/|ssh://[^/]+/|git@[^:]+:)##; s#\.git$##' <<<"$origin_url")"
     fi
 fi
+
+GH_REL_REPO="${GH_REL_REPO:-${GITHUB_REPOSITORY:-$GH_BUILD_REPO}}"
+[[ -n $GH_REL_REPO ]] || die "GH_REL_REPO environment variable is required (e.g. 'username/electron-clang')!"
 
 # Generate build info
 rel_date="$(LC_TIME=C date "+%Y%m%d")"
@@ -101,13 +119,17 @@ fi
 # Unpacked Git pushes are disabled by default to avoid bloating Git history with binaries
 git_push_enabled=0
 if [[ $skip_git_push == "0" ]]; then
-    git_push_enabled=1
-    large_files="$(find "$install_dir" -type f -size +104857599c)"
-    if [[ -n $large_files ]] && [[ $force_git_push != "1" ]]; then
-        echo "Warning: The following files exceed GitHub's 100 MiB per-file Git limit:" >&2
-        printf '%s\n' "$large_files" >&2
-        echo "Skipping unpacked Git push and publishing release tarball asset instead (set ELECTRON_FORCE_GIT_PUSH=1 to force)." >&2
-        git_push_enabled=0
+    if [[ $GH_REL_REPO == "$GH_BUILD_REPO" ]] && [[ $force_git_push != "1" ]]; then
+        echo "Warning: GH_REL_REPO matches GH_BUILD_REPO ('$GH_REL_REPO'); skipping unpacked Git push to avoid overwriting source repository (set ELECTRON_FORCE_GIT_PUSH=1 to force)." >&2
+    else
+        git_push_enabled=1
+        large_files="$(find "$install_dir" -type f -size +104857599c)"
+        if [[ -n $large_files ]] && [[ $force_git_push != "1" ]]; then
+            echo "Warning: The following files exceed GitHub's 100 MiB per-file Git limit:" >&2
+            printf '%s\n' "$large_files" >&2
+            echo "Skipping unpacked Git push and publishing release tarball asset instead (set ELECTRON_FORCE_GIT_PUSH=1 to force)." >&2
+            git_push_enabled=0
+        fi
     fi
 fi
 
@@ -164,44 +186,86 @@ Builder commit: https://github.com/$GH_BUILD_REPO/commit/$builder_commit"
     fi
     popd >/dev/null || die "Failed to leave '$rel_repo'"
 elif [[ -z $rel_branch ]]; then
-    if repo_info="$(gh_call GET api "" -sS 2>/dev/null)"; then
-        rel_branch="$(jq -r '.default_branch // empty' <<<"$repo_info")"
+    if [[ $GH_REL_REPO == "$GH_BUILD_REPO" ]]; then
+        rel_branch="$builder_commit"
+    else
+        if repo_info="$(gh_call GET api "" -sS 2>/dev/null)"; then
+            rel_branch="$(jq -r '.default_branch // empty' <<<"$repo_info")"
+        fi
+        rel_branch="${rel_branch:-main}"
     fi
-    rel_branch="${rel_branch:-main}"
 fi
 
-# Delete the existing release with this date, if necessary
+# Package toolchain tarball, checksum, and build metadata before modifying releases
+tarball_name=""
+tarball_mime=""
+extract_cmd=""
+tarball_sha256=""
+tarball_size=""
+sha256_file=""
+info_file="electron-clang-$rel_date-info.txt"
+
+if ((!git_push_enabled)) || [[ $upload_tarball == "1" ]]; then
+    if command -v zstd >/dev/null 2>&1; then
+        tarball_name="electron-clang-$rel_date.tar.zst"
+        tarball_mime="application/zstd"
+        extract_cmd="tar --zstd -xf -"
+        tar -I "zstd -T0 -19" --exclude=".gitignore" -cf "$workdir/$tarball_name" -C "$install_dir" .
+    else
+        tarball_name="electron-clang-$rel_date.tar.xz"
+        tarball_mime="application/x-xz"
+        extract_cmd="tar -xJf -"
+        tar --exclude=".gitignore" -cJf "$workdir/$tarball_name" -C "$install_dir" .
+    fi
+
+    sha256_file="$tarball_name.sha256"
+    (cd "$workdir" && sha256sum "$tarball_name" >"$sha256_file")
+    tarball_sha256="$(awk '{print $1}' "$workdir/$sha256_file")"
+    tarball_size="$(du -sh "$workdir/$tarball_name" | awk '{print $1}')"
+fi
+
+{
+    echo "Build Date: $rel_friendly_date ($rel_date)"
+    echo "Clang Version: $clang_version"
+    echo "LLVM Commit: $llvm_commit_url"
+    echo "Binutils Version: $binutils_ver"
+    if [[ -n $GH_BUILD_REPO ]]; then
+        echo "Builder Commit: https://github.com/$GH_BUILD_REPO/commit/$builder_commit"
+    else
+        echo "Builder Commit: $builder_commit"
+    fi
+    echo "Host GLIBC: $glibc_ver"
+    if [[ -n $tarball_name ]]; then
+        echo "Archive: $tarball_name"
+        echo "Size: $tarball_size"
+        echo "SHA256: $tarball_sha256"
+    fi
+} >"$workdir/$info_file"
+
+# Delete the existing release and tag with this date, if necessary
 if resp="$(gh_call GET api "releases/tags/$rel_date" -sS 2>/dev/null)"; then
     old_rel_id="$(jq -r .id <<<"$resp")"
     if [[ -n $old_rel_id ]] && [[ $old_rel_id != "null" ]]; then
         gh_call DELETE api "releases/$old_rel_id" -sS >/dev/null
     fi
 fi
-
-# Prepare tarball metadata so the download command can be included in the release body
-tarball_name=""
-tarball_mime=""
-extract_cmd=""
-if ((!git_push_enabled)) || [[ $upload_tarball == "1" ]]; then
-    if command -v zstd >/dev/null 2>&1; then
-        tarball_name="electron-clang-$rel_date.tar.zst"
-        tarball_mime="application/zstd"
-        extract_cmd="tar --zstd -xf -"
-    else
-        tarball_name="electron-clang-$rel_date.tar.xz"
-        tarball_mime="application/x-xz"
-        extract_cmd="tar -xJf -"
-    fi
+if gh_call GET api "git/ref/tags/$rel_date" -sS >/dev/null 2>&1; then
+    gh_call DELETE api "git/refs/tags/$rel_date" -sS >/dev/null
 fi
 
 # Create new release
-rel_body="Automated build of LLVM + Clang $clang_version as of commit [$short_llvm_commit]($llvm_commit_url) and binutils $binutils_ver.
+rel_body="Automated build of **Electron Clang $clang_version** as of LLVM commit [$short_llvm_commit]($llvm_commit_url) and binutils \`$binutils_ver\`.
 
+- **Clang version:** \`$clang_version\`
+- **LLVM commit:** [$short_llvm_commit]($llvm_commit_url)
+- **Binutils version:** \`$binutils_ver\`
 - **Minimum glibc:** \`$glibc_ver\`"
 
 if [[ -n $tarball_name ]]; then
     expected_tarball_url="https://github.com/$GH_REL_REPO/releases/download/$rel_date/$tarball_name"
     rel_body+="
+- **Archive:** \`$tarball_name\` ($tarball_size)
+- **SHA-256:** \`$tarball_sha256\`
 
 ### Quick Download & Extract
 \`\`\`bash
@@ -212,30 +276,25 @@ fi
 payload="$(jq -nc \
     --arg tag_name "$rel_date" \
     --arg target_commitish "$rel_branch" \
-    --arg name "$rel_friendly_date" \
+    --arg name "Electron Clang $rel_date" \
     --arg body "$rel_body" \
-    '{tag_name: $tag_name, target_commitish: $target_commitish, name: $name, body: $body}')"
+    '{tag_name: $tag_name, target_commitish: $target_commitish, name: $name, body: $body, make_latest: "true"}')"
 resp="$(gh_call POST api "releases" --data-binary "@-" -sS <<<"$payload")"
 rel_url="$(jq -r .html_url <<<"$resp")"
 rel_id="$(jq -r .id <<<"$resp")"
 echo "Release created: $rel_url"
 echo "Release ID: $rel_id"
 
-# Upload tarball asset
+# Upload release assets (tarball, sha256 checksum, and build info)
 tarball_url=""
 if [[ -n $tarball_name ]]; then
-    if [[ $tarball_name == *.tar.zst ]]; then
-        tar -I "zstd -T0 -19" --exclude=".gitignore" -cf "$workdir/$tarball_name" -C "$install_dir" .
-    else
-        tar --exclude=".gitignore" -cJf "$workdir/$tarball_name" -C "$install_dir" .
-    fi
-
-    asset_resp="$(gh_call POST uploads "releases/$rel_id/assets?name=$tarball_name" \
-        -H "Content-Type: $tarball_mime" \
-        --data-binary "@$workdir/$tarball_name" -sS)"
-    tarball_url="$(jq -r .browser_download_url <<<"$asset_resp")"
+    tarball_url="$(upload_asset "$rel_id" "$workdir/$tarball_name" "$tarball_mime")"
     echo "Asset uploaded: $tarball_url"
+    sha_url="$(upload_asset "$rel_id" "$workdir/$sha256_file" "text/plain")"
+    echo "Checksum uploaded: $sha_url"
 fi
+info_url="$(upload_asset "$rel_id" "$workdir/$info_file" "text/plain")"
+echo "Build info uploaded: $info_url"
 
 # Send Telegram notification
 if [[ -n ${TG_CHAT_ID:-} ]] && [[ -n ${TG_TOKEN:-} ]]; then

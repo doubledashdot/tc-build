@@ -1,4 +1,7 @@
-name: Build & upload Electron Clang
+name: Build & release Electron Clang
+
+permissions:
+  contents: write
 
 on:
   workflow_dispatch:
@@ -32,9 +35,9 @@ on:
           - kernel-defconfig-slim
           - none
       upload:
-        description: 'Upload built toolchain to GH_REL_REPO'
+        description: 'Create GitHub Release with built toolchain'
         required: false
-        default: false
+        default: true
         type: boolean
   schedule:
     - cron: '0 22 * * SAT'
@@ -104,12 +107,12 @@ jobs:
               ./build-toolchain.sh
             '
 
-      - name: Upload Electron Clang
-        if: ${{ github.event_name == 'schedule' || inputs.upload }}
+      - name: Release Electron Clang
+        if: ${{ success() && (github.event_name != 'workflow_dispatch' || inputs.upload) }}
         env:
           GH_USER: ${{ github.actor }}
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
-          GH_REL_REPO: ${{ vars.GH_REL_REPO || format('{0}/electron-clang', github.repository_owner) }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_REL_REPO: ${{ vars.GH_REL_REPO || github.repository }}
           GH_REL_BRANCH: ${{ vars.GH_REL_BRANCH || '' }}
           GH_BUILD_REPO: ${{ github.repository }}
           GH_RUN_ID: ${{ github.run_id }}
