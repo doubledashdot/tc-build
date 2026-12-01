@@ -205,7 +205,7 @@ tarball_size=""
 sha256_file=""
 info_file="electron-clang-$rel_date-info.txt"
 
-if ((!git_push_enabled)) || [[ $upload_tarball == "1" ]]; then
+if ((! git_push_enabled)) || [[ $upload_tarball == "1" ]]; then
     if command -v zstd >/dev/null 2>&1; then
         tarball_name="electron-clang-$rel_date.tar.zst"
         tarball_mime="application/zstd"
