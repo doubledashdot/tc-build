@@ -39,8 +39,6 @@ on:
         required: false
         default: true
         type: boolean
-  schedule:
-    - cron: '0 22 * * SAT'
 
 jobs:
   build:
